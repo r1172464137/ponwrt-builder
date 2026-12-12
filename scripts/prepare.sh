@@ -8,9 +8,26 @@ B=$(cd "$(dirname "$0")/.." && pwd) # builder 仓库根
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 
+# 本仓库自带的稳定性补丁（在算 vermagic 之前放进 target/linux/airoha，确保 core 与 firmware 同 vermagic）
+pv=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/airoha/Makefile)
+if [ -d "$B/patches/kernel" ] && ls "$B/patches/kernel/"*.patch >/dev/null 2>&1; then
+	cp "$B/patches/kernel/"*.patch "target/linux/airoha/patches-$pv/"
+	echo "已放入内核补丁：$(ls "$B/patches/kernel/"*.patch | wc -l) 个"
+fi
+if [ -d "$B/patches/pon_drivers" ] && ls "$B/patches/pon_drivers/"*.patch >/dev/null 2>&1; then
+	for p in "$B/patches/pon_drivers/"*.patch; do
+		patch -d feeds/pon_drivers -p1 --fuzz=0 --batch <"$p"
+	done
+	echo "已应用 pon_drivers 补丁：$(ls "$B/patches/pon_drivers/"*.patch | wc -l) 个"
+fi
+if [ -d "$B/patches/firewall4" ] && ls "$B/patches/firewall4/"*.patch >/dev/null 2>&1; then
+	mkdir -p package/network/config/firewall4/patches
+	cp "$B/patches/firewall4/"*.patch package/network/config/firewall4/patches/
+	echo "已放入 firewall4 补丁：$(ls "$B/patches/firewall4/"*.patch | wc -l) 个"
+fi
+
 # 固定 vermagic（学 sbwml）：kmod 不再随「这次选了哪些包」变，固件和 core 分开编也能互相装。
 # 但 ponwrt 常在内核版本不变时改 airoha / generic 补丁，所以把这两个目录的内容也算进去，补丁一变就换一个 vermagic
-pv=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/airoha/Makefile)
 khash=$(sed -n "s/^LINUX_KERNEL_HASH-$pv\.[0-9]* = //p" "target/linux/generic/kernel-$pv")
 [ -n "$khash" ] || { echo "找不到内核 $pv 的 HASH" >&2; exit 1; }
 thash=$(find target/linux/airoha target/linux/generic -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)

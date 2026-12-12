@@ -1,0 +1,50 @@
+From: PonWrt Maintainer <noreply@ponwrt.local>
+Subject: [PATCH] firewall4: exclude L3 TUN devices from flowtable
+
+Exclude L3 TUN interfaces (sysfs ARP type 65534 / ARPHRD_NONE such as
+EasyTier tun0 or tailscale0) from fw4 flowtable offload device resolution
+so hardware offloading does not register unsupported virtual TUN devices.
+---
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index e920c32..56b46d0 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -524,6 +524,17 @@ function nft_try_fullcone() {
+ 	return ok;
+ }
+ 
++function is_l3_tun_device(dev) {
++	let fd = fs.open(`/sys/class/net/${dev}/type`, "r");
++	if (!fd)
++		return false;
++
++	let dev_type = trim(fd.read("all"));
++	fd.close();
++
++	return (dev_type == "65534");
++}
++
+ 
+ return {
+ 	read_kernel_version: function() {
+@@ -560,7 +571,10 @@ return {
+ 		if (!devices)
+ 			return null;
+ 
+-		devices = sort(uniq(devices));
++		devices = filter(sort(uniq(devices)), dev => !is_l3_tun_device(dev));
++
++		if (!length(devices))
++			return null;
+ 
+ 		if (!nft_try_hw_offload(devices)) {
+ 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+@@ -583,7 +597,7 @@ return {
+ 
+ 			for (let zone in this.zones())
+ 				for (let device in zone.related_physdevs)
+-					if (fs.access(`/sys/class/net/${device}`))
++					if (fs.access(`/sys/class/net/${device}`) && !is_l3_tun_device(device))
+ 						push(devices, device);
+ 
+ 			devices = sort(uniq(devices));

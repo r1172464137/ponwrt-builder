@@ -36,7 +36,10 @@ jobs:
       build: ${{ steps.c.outputs.build }}
       sha: ${{ steps.c.outputs.sha }}
       pon: ${{ steps.c.outputs.pon }}
+      patches: ${{ steps.c.outputs.patches }}
     steps:
+      - uses: actions/checkout@v4
+
       - id: c
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,12 +48,15 @@ jobs:
         run: |
           sha=$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)
           pon=$(gh api "repos/$PON_DRIVERS/commits?per_page=1" --jq '.[0].sha')
+          phash=$(find patches -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)
           last=$(curl -fsSL "https://raw.githubusercontent.com/$CORE_REPO/main/state.json" 2>/dev/null || echo '{}')
           lsha=$(jq -r '.ponwrt // empty' <<<"$last")
           lpon=$(jq -r '.pon_drivers // empty' <<<"$last")
+          lphash=$(jq -r '.builder_patches // empty' <<<"$last")
           build=false why=
           if [ "$FORCE" = true ]; then build=true why="手动强制"
           elif [ -z "$lsha" ]; then build=true why="还没编过"
+          elif [ "$phash" != "$lphash" ]; then build=true why="本地补丁有变化"
           elif [ "$pon" != "$lpon" ]; then build=true why="PON 驱动 feed 有新提交"
           elif [ "$sha" != "$lsha" ]; then
             # 只有内核、内核模块、工具链相关的改动才需要重编 kmod；对比结果超过 300 个文件时 API 会截断，直接当作有变化
@@ -60,8 +66,8 @@ jobs:
               build=true why="上游 $lsha..$sha 改了内核相关文件"
             fi
           fi
-          echo "ponwrt $sha / pon-drivers $pon → build=$build ${why}" | tee -a "$GITHUB_STEP_SUMMARY"
-          { echo "build=$build"; echo "sha=$sha"; echo "pon=$pon"; } >>"$GITHUB_OUTPUT"
+          echo "ponwrt $sha / pon-drivers $pon / patches ${phash:0:10} → build=$build ${why}" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "build=$build"; echo "sha=$sha"; echo "pon=$pon"; echo "patches=$phash"; } >>"$GITHUB_OUTPUT"
 
   build:
     name: 编译内核和全部 kmod
@@ -159,6 +165,7 @@ jobs:
           NAME: ${{ steps.pack.outputs.name }}
           SHA: ${{ needs.check.outputs.sha }}
           PON: ${{ needs.check.outputs.pon }}
+          PATCHES: ${{ needs.check.outputs.patches }}
         run: |
           eval "$(ssh-agent -s)" >/dev/null
           ssh-add - <<<"$DEPLOY_KEY" 2>/dev/null
@@ -167,8 +174,8 @@ jobs:
           mkdir -p "$CORE_PATH"
           rm -rf "$CORE_PATH/$NAME"
           cp -a "/mnt/build/out/$NAME" "$CORE_PATH/$NAME"
-          jq -n --arg p "$SHA" --arg d "$PON" --arg n "$NAME" --arg t "$(date -u +%FT%TZ)" \
-            '{ponwrt: $p, pon_drivers: $d, latest: $n, updated: $t}' >state.json
+          jq -n --arg p "$SHA" --arg d "$PON" --arg b "$PATCHES" --arg n "$NAME" --arg t "$(date -u +%FT%TZ)" \
+            '{ponwrt: $p, pon_drivers: $d, builder_patches: $b, latest: $n, updated: $t}' >state.json
           python3 scripts/index.py
           # 每次只保留一个提交：历史里堆二进制会让仓库越来越大；各内核版本的目录本身都保留
           git checkout -q --orphan new

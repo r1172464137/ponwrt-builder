@@ -19,7 +19,8 @@ md5( 内核源码 tarball 的 hash + target/linux/airoha 与 target/linux/generi
 
 ## 目录
 
-- `scripts/prepare.sh`：在 ponwrt 源码根目录运行，装 feeds、固定 vermagic、生成配置（只选 XG-040G-MD 两个变体）。
+- `scripts/prepare.sh`：在 ponwrt 源码根目录运行，装 feeds、应用 `patches/`、固定 vermagic、生成配置（只选 XG-040G-MD 两个变体）。
+- `patches/`：本仓库自带的稳定性补丁（`kernel/` 放入 `target/linux/airoha/patches-6.18/`，`pon_drivers/` 打到 `feeds/pon_drivers`，`firewall4/` 放入 `package/network/config/firewall4/patches/`）。
 - `config/core.config`、`config/firmware.config`：两种构建在 ponwrt 默认配置之上追加的选项。
 - `keys/ponwrt-builder.pem`：apk 索引签名公钥。
 

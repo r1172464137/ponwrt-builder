@@ -27,3 +27,9 @@ uci set luci.main.mediaurlbase=/luci-static/shadcn
 uci commit luci
 exit 0
 EOF
+
+# 硬件流卸载回落 CPU 时避免 TCP 窗口校验误判 INVALID 导致连接卡顿
+mkdir -p files/etc/sysctl.d
+cat >files/etc/sysctl.d/99-ponwrt-offload.conf <<'EOF'
+net.netfilter.nf_conntrack_tcp_be_liberal=1
+EOF
