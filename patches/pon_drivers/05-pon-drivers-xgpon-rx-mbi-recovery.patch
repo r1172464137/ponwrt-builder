@@ -1,214 +1,242 @@
-From: PonWrt Maintainers <noreply@ponwrt.local>
-Subject: [PATCH] airoha-xpon: recover from sustained O5 RX MBI FIFO overrun storms
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Date: Thu, 10 Dec 2026 05:28:05 +0000
+Subject: [PATCH] airoha-xpon: recover AN7581 XG-PON RX MBI overrun storms
 
-When XG-PON steady-state O5 hits a sustained downstream RX MBI header/payload
-FIFO overrun storm (FIFO_ERR_STS[8:7], 0x00000180), airoha_xpon_xgpon_irq()
-previously only incremented counters, wrote W1C status bits, and logged a
-ratelimited warning, leaving the data path wedged indefinitely.
+Restart the MAC after 32 RX MBI overrun interrupts within a rolling
+five-second window while the ONU is in O5 and XGTC is in sync. Clear IRQ
+history on MAC restart and enforce a 60-second cooldown after recovery.
 
-Monitor overrun counter deltas in the 250 ms state_lock poll
-(airoha_xpon_xgpon_advance()) instead of raw hard-IRQ counts:
-- Ignore isolated spikes and reset the detection window after 1 s of quiet.
-- Require O5 steady state with overruns spanning >= 5 s and >= 10 events.
-- Trigger airoha_xpon_xgpon_restart_mac() (retaining PHY RX sync) with a
-  60 s cooldown, switchable at runtime via xgpon_rx_overrun_recovery=0/1.
+Report MBI IRQ and recovery counters in debugfs for field validation.
 
+Ported from coolsnowwolf/packages@91fa4c4b02a9f0921ac1b26a07571bdc5b680f63
+to pbs05/openwrt-pon-drivers@47ad313.
+Link: https://github.com/pbs05/ponwrt/issues/49
 ---
+diff --git a/airoha-xpon/src/airoha-xpon-diagnostics.c b/airoha-xpon/src/airoha-xpon-diagnostics.c
+index 6f99501..0fd3c8f 100644
+--- a/airoha-xpon/src/airoha-xpon-diagnostics.c
++++ b/airoha-xpon/src/airoha-xpon-diagnostics.c
+@@ -487,6 +487,14 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
+ 	/* Only the active MAC has a clock under the selected line mode. */
+ 	available = xpon->active_mode_valid && xpon->mac_initialized;
+ 	seq_printf(m, "available: %d\n", available);
++	if (xpon->recover_rx_mbi)
++		seq_printf(m,
++		           "rx_mbi_header_overrun_irqs: %u\n"
++		           "rx_mbi_payload_overrun_irqs: %u\n"
++		           "rx_mbi_recoveries: %u\n",
++		           READ_ONCE(xpon->stats.rx_mbi_header_overrun_irq_count),
++		           READ_ONCE(xpon->stats.rx_mbi_payload_overrun_irq_count),
++		           xpon->stats.rx_mbi_recovery_count);
+ 	if (!available)
+ 		goto out;
+ 	epon = airoha_xpon_mode_is_epon(xpon->active_mode);
+diff --git a/airoha-xpon/src/airoha-xpon-main.c b/airoha-xpon/src/airoha-xpon-main.c
+index f42644d..4c50816 100644
+--- a/airoha-xpon/src/airoha-xpon-main.c
++++ b/airoha-xpon/src/airoha-xpon-main.c
+@@ -453,6 +453,9 @@ static void airoha_xpon_link_work(struct work_struct *work)
+ 	    airoha_xpon_epon_recover_tx(xpon))
+ 		goto out_requeue;
+ 
++	if (airoha_xpon_handle_optical_loss_locked(xpon, phy_events, &delay))
++		goto out_requeue;
++
+ 	/* IRQ queues Deactivate; link_work commits the plain MAC reset under state_lock. */
+ 	if (!airoha_xpon_mode_is_epon(xpon->active_mode)) {
+ 		if (atomic_xchg(&xpon->mac_restart_pending, 0))
+@@ -461,9 +464,6 @@ static void airoha_xpon_link_work(struct work_struct *work)
+ 			airoha_xpon_retry_data_paths(xpon);
+ 	}
+ 
+-	if (airoha_xpon_handle_optical_loss_locked(xpon, phy_events, &delay))
+-		goto out_requeue;
+-
+ 	airoha_xpon_advance_rx_locked(xpon, phy_events, &delay);
+ 
+ out_requeue:
+@@ -588,6 +588,9 @@ static int airoha_xpon_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	xpon->dev = dev;
++	xpon->recover_rx_mbi =
++		of_device_is_compatible(dev->of_node, "airoha,an7581-xpon-mac");
++	spin_lock_init(&xpon->rx_mbi_lock);
+ 	mutex_init(&xpon->state_lock);
+ 	mutex_init(&xpon->ploam_lock);
+ 	INIT_LIST_HEAD(&xpon->netlink_node);
 diff --git a/airoha-xpon/src/airoha-xpon-private.h b/airoha-xpon/src/airoha-xpon-private.h
-index d2bf22a..5556bca 100644
+index d2bf22a..e237953 100644
 --- a/airoha-xpon/src/airoha-xpon-private.h
 +++ b/airoha-xpon/src/airoha-xpon-private.h
-@@ -184,6 +184,14 @@ struct airoha_xpon_stats {
+@@ -9,6 +9,7 @@
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+ #include <linux/pcs/pcs-airoha.h>
++#include <linux/spinlock.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
+ 
+@@ -184,6 +185,7 @@ struct airoha_xpon_stats {
  	unsigned int mac_error_irq_count;
  	unsigned int rx_mbi_header_overrun_irq_count;
  	unsigned int rx_mbi_payload_overrun_irq_count;
-+	unsigned int rx_mbi_overrun_recovery_count;
-+	u32 rx_mbi_overrun_last;
-+	u32 rx_mbi_overrun_window_events;
-+	unsigned long rx_mbi_overrun_since;
-+	unsigned long rx_mbi_overrun_last_event;
-+	unsigned long rx_mbi_overrun_cooldown_until;
-+	bool rx_mbi_overrun_active;
-+	bool rx_mbi_overrun_cooldown_active;
++	unsigned int rx_mbi_recovery_count;
  	unsigned int tx_late_error_count;
  	unsigned int tx_resync_count;
  	unsigned int tx_resync_failure_count;
-@@ -328,6 +336,14 @@ struct airoha_xpon {
-  * Every fifth recovery from attempt 2 also resets SCU; others reset PMA.
-  */
- #define AIROHA_XPON_FULL_REINIT_PERIOD 5
-+/*
-+ * Recover from sustained O5 RX MBI FIFO overrun storms without resetting on
-+ * isolated single-IRQ spikes.
-+ */
-+#define AIROHA_XGPON_RX_MBI_OVERRUN_WINDOW_MS   5000
-+#define AIROHA_XGPON_RX_MBI_OVERRUN_QUIET_MS    1000
-+#define AIROHA_XGPON_RX_MBI_OVERRUN_MIN_EVENTS  10
-+#define AIROHA_XGPON_RX_MBI_OVERRUN_COOLDOWN_MS 60000
+@@ -254,6 +256,8 @@ struct airoha_xpon_data_path_state {
+ 	bool configured;
+ };
  
- static inline u32 airoha_xgpon_read(struct airoha_xpon *xpon, u32 reg)
- {
++#define AIROHA_XPON_MBI_OVERRUN_THRESHOLD 32
++
+ struct airoha_xpon {
+ 	struct device *dev;
+ 	struct dentry *debug_dir;
+@@ -292,6 +296,14 @@ struct airoha_xpon {
+ 	atomic_t tx_resync_pending;
+ 	/* Assign_Alloc-ID queues deferred data paths for link_work. */
+ 	atomic_t data_path_retry_pending;
++	bool recover_rx_mbi;
++	/* Shared between the MAC IRQ and link_work. */
++	spinlock_t rx_mbi_lock;
++	u64 rx_mbi_overruns[AIROHA_XPON_MBI_OVERRUN_THRESHOLD];
++	unsigned int rx_mbi_next;
++	unsigned int rx_mbi_count;
++	u64 rx_mbi_storm_until;
++	u64 rx_mbi_recover_after;
+ 	enum airoha_xgpon_onu_state onu_state;
+ 	u16 onu_id;
+ 	u32 eqd;
 diff --git a/airoha-xpon/src/airoha-xpon-xgpon.c b/airoha-xpon/src/airoha-xpon-xgpon.c
-index fb86a12..1cc5310 100644
+index fb86a12..f1e46dc 100644
 --- a/airoha-xpon/src/airoha-xpon-xgpon.c
 +++ b/airoha-xpon/src/airoha-xpon-xgpon.c
-@@ -4,12 +4,32 @@
+@@ -4,12 +4,49 @@
  #include <linux/bitfield.h>
  #include <linux/delay.h>
  #include <linux/iopoll.h>
 +#include <linux/jiffies.h>
-+#include <linux/moduleparam.h>
  #include <linux/workqueue.h>
  
  #include "airoha-xpon-private.h"
  #include "airoha-xpon-omci.h"
  #include "airoha-xpon-xgpon.h"
  
-+static bool xgpon_rx_overrun_recovery = true;
-+module_param(xgpon_rx_overrun_recovery, bool, 0644);
-+MODULE_PARM_DESC(
-+	xgpon_rx_overrun_recovery,
-+	"Reset the XG-PON MAC epoch when O5 RX MBI FIFO overrun storms persist");
++#define AIROHA_XPON_MBI_OVERRUN_WINDOW_MS 5000
++#define AIROHA_XPON_MBI_RECOVERY_COOLDOWN_MS 60000
 +
-+static void airoha_xpon_xgpon_reset_rx_overrun_window(struct airoha_xpon *xpon)
++static void airoha_xpon_xgpon_record_mbi_overrun(struct airoha_xpon *xpon)
 +{
-+	u32 total = READ_ONCE(xpon->stats.rx_mbi_header_overrun_irq_count) +
-+	            READ_ONCE(xpon->stats.rx_mbi_payload_overrun_irq_count);
++	const unsigned int threshold = ARRAY_SIZE(xpon->rx_mbi_overruns);
++	const unsigned long window = msecs_to_jiffies(AIROHA_XPON_MBI_OVERRUN_WINDOW_MS);
++	unsigned long flags;
++	u64 now = get_jiffies_64();
 +
-+	xpon->stats.rx_mbi_overrun_last = total;
-+	xpon->stats.rx_mbi_overrun_window_events = 0;
-+	xpon->stats.rx_mbi_overrun_since = 0;
-+	xpon->stats.rx_mbi_overrun_last_event = 0;
-+	xpon->stats.rx_mbi_overrun_active = false;
++	if (!xpon->recover_rx_mbi ||
++	    READ_ONCE(xpon->active_mode) != AIROHA_XPON_MODE_XGPON ||
++	    READ_ONCE(xpon->onu_state) != AIROHA_XGPON_O5)
++		return;
++
++	spin_lock_irqsave(&xpon->rx_mbi_lock, flags);
++	xpon->rx_mbi_overruns[xpon->rx_mbi_next] = now;
++	xpon->rx_mbi_next = (xpon->rx_mbi_next + 1) % threshold;
++	if (xpon->rx_mbi_count < threshold)
++		xpon->rx_mbi_count++;
++	/* Remember a qualifying burst until the link worker runs. */
++	if (xpon->rx_mbi_count == threshold &&
++	    now - xpon->rx_mbi_overruns[xpon->rx_mbi_next] <= window)
++		xpon->rx_mbi_storm_until = now + window;
++	spin_unlock_irqrestore(&xpon->rx_mbi_lock, flags);
++}
++
++/* The caller has masked and drained the MAC IRQ. */
++static void airoha_xpon_xgpon_clear_epoch_events(struct airoha_xpon *xpon)
++{
++	atomic_set(&xpon->mac_restart_pending, 0);
++	xpon->rx_mbi_count = 0;
++	xpon->rx_mbi_next = 0;
++	xpon->rx_mbi_storm_until = 0;
 +}
 +
  static void airoha_xpon_xgpon_release_mac_interfaces(struct airoha_xpon *xpon)
  {
  	/* Clear MBI/MPI stop bits after SW_RST is released. */
-@@ -289,9 +309,17 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
- 		                   bwm_check);
- 		xpon->stats.mac_error_irq_count++;
- 		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN)
--			xpon->stats.rx_mbi_header_overrun_irq_count++;
-+			WRITE_ONCE(
-+				xpon->stats.rx_mbi_header_overrun_irq_count,
-+				READ_ONCE(xpon->stats
-+						  .rx_mbi_header_overrun_irq_count) +
-+					1);
+@@ -144,7 +181,7 @@ void airoha_xpon_set_onu_state(struct airoha_xpon *xpon,
+ 	                         AIROHA_XGPON_ACTIVATION_STATE_MASK,
+ 	                         FIELD_PREP(AIROHA_XGPON_ACTIVATION_STATE_MASK,
+ 	                                    state));
+-	xpon->onu_state = state;
++	WRITE_ONCE(xpon->onu_state, state);
+ 	airoha_xpon_leds_update(xpon);
+ }
+ 
+@@ -292,6 +329,9 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
+ 			xpon->stats.rx_mbi_header_overrun_irq_count++;
  		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)
--			xpon->stats.rx_mbi_payload_overrun_irq_count++;
-+			WRITE_ONCE(
-+				xpon->stats.rx_mbi_payload_overrun_irq_count,
-+				READ_ONCE(xpon->stats
-+						  .rx_mbi_payload_overrun_irq_count) +
-+					1);
+ 			xpon->stats.rx_mbi_payload_overrun_irq_count++;
++		if (fifo_error & (AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN |
++		                  AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN))
++			airoha_xpon_xgpon_record_mbi_overrun(xpon);
  
  		airoha_xgpon_write(xpon, AIROHA_XGPON_FIFO_ERR_STS, U32_MAX);
  		airoha_xgpon_write(xpon, AIROHA_XGPON_TX_ERR_STS, U32_MAX);
-@@ -456,6 +484,7 @@ static int airoha_xpon_xgpon_start_control(struct airoha_xpon *xpon)
- 	                           AIROHA_XGPON_INT_FIFO_ERROR);
- 	xpon->xgpon_irq_enabled = true;
- 	xpon->mac_initialized = true;
-+	airoha_xpon_xgpon_reset_rx_overrun_window(xpon);
- 	xpon->lifecycle = AIROHA_XPON_PROTOCOL_ACTIVATING;
+@@ -598,6 +638,7 @@ void airoha_xpon_xgpon_stop_rx(struct airoha_xpon *xpon)
+ 		xpon->xgpon_irq_enabled = false;
+ 		synchronize_irq(xpon->mac_irq);
+ 	}
++	airoha_xpon_xgpon_clear_epoch_events(xpon);
  
- 	dev_info(
-@@ -619,6 +648,7 @@ void airoha_xpon_xgpon_stop_rx(struct airoha_xpon *xpon)
- 	xpon->crypto.o4_key_switch_observed = false;
- 	xpon->burst_profile_programmed = false;
- 	xpon->rx_active = false;
-+	airoha_xpon_xgpon_reset_rx_overrun_window(xpon);
- 	xpon->lifecycle = AIROHA_XPON_WAIT_OPTICAL_SIGNAL;
+ 	airoha_xpon_xgpon_counters_update(xpon);
+ 	ret = airoha_pcs_pon_stop_rx(xpon->pcs);
+@@ -629,6 +670,7 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
+ 	airoha_xgpon_write(xpon, AIROHA_XGPON_INT_ENABLE, 0);
+ 	xpon->xgpon_irq_enabled = false;
+ 	synchronize_irq(xpon->mac_irq);
++	airoha_xpon_xgpon_clear_epoch_events(xpon);
+ 	if (xpon->mac_initialized)
+ 		airoha_xpon_xgpon_stop_mac_interfaces(xpon, reason);
+ 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,
+@@ -646,6 +688,32 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
+ 	         reason);
  }
  
-@@ -640,6 +670,7 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
- 	xpon->crypto.activation_keys_programmed = false;
- 	xpon->crypto.o4_key_switch_observed = false;
- 	xpon->burst_profile_programmed = false;
-+	airoha_xpon_xgpon_reset_rx_overrun_window(xpon);
- 	xpon->lifecycle = AIROHA_XPON_WAIT_LINE_SYNC;
- 
- 	dev_info(xpon->dev, "XG-PON MAC epoch reset (%s); PHY RX retained\n",
-@@ -747,6 +778,71 @@ static void airoha_xpon_xgpon_advance_xgtc(struct airoha_xpon *xpon,
- 	airoha_xpon_xgpon_recover_no_sync(xpon, delay);
- }
- 
-+static bool
-+airoha_xpon_xgpon_check_rx_mbi_overrun_locked(struct airoha_xpon *xpon)
++/* Called by link_work with state_lock held and XGTC in sync. */
++static bool airoha_xpon_xgpon_recover_mbi(struct airoha_xpon *xpon)
 +{
-+	unsigned long now = jiffies;
-+	u32 total, delta;
++	unsigned long flags;
++	u64 now, storm_until;
 +
-+	lockdep_assert_held(&xpon->state_lock);
-+
-+	total = READ_ONCE(xpon->stats.rx_mbi_header_overrun_irq_count) +
-+	        READ_ONCE(xpon->stats.rx_mbi_payload_overrun_irq_count);
-+	delta = total - xpon->stats.rx_mbi_overrun_last;
-+	xpon->stats.rx_mbi_overrun_last = total;
-+
-+	if (!READ_ONCE(xgpon_rx_overrun_recovery) || !xpon->mac_initialized ||
-+	    xpon->onu_state != AIROHA_XGPON_O5) {
-+		airoha_xpon_xgpon_reset_rx_overrun_window(xpon);
-+		return false;
-+	}
-+
-+	if (xpon->stats.rx_mbi_overrun_cooldown_active &&
-+	    time_after_eq(now, xpon->stats.rx_mbi_overrun_cooldown_until))
-+		xpon->stats.rx_mbi_overrun_cooldown_active = false;
-+
-+	if (delta) {
-+		if (!xpon->stats.rx_mbi_overrun_active) {
-+			xpon->stats.rx_mbi_overrun_active = true;
-+			xpon->stats.rx_mbi_overrun_since = now;
-+			xpon->stats.rx_mbi_overrun_window_events = 0;
-+		}
-+		xpon->stats.rx_mbi_overrun_last_event = now;
-+		xpon->stats.rx_mbi_overrun_window_events += delta;
-+	} else if (xpon->stats.rx_mbi_overrun_active &&
-+	           time_after(now,
-+	                      xpon->stats.rx_mbi_overrun_last_event +
-+	                              msecs_to_jiffies(
-+	                                      AIROHA_XGPON_RX_MBI_OVERRUN_QUIET_MS))) {
-+		airoha_xpon_xgpon_reset_rx_overrun_window(xpon);
-+		return false;
-+	}
-+
-+	if (!xpon->stats.rx_mbi_overrun_active ||
-+	    xpon->stats.rx_mbi_overrun_cooldown_active ||
-+	    xpon->stats.rx_mbi_overrun_window_events <
-+	            AIROHA_XGPON_RX_MBI_OVERRUN_MIN_EVENTS ||
-+	    time_before(now,
-+	                xpon->stats.rx_mbi_overrun_since +
-+	                        msecs_to_jiffies(
-+	                                AIROHA_XGPON_RX_MBI_OVERRUN_WINDOW_MS)))
++	if (!xpon->recover_rx_mbi || xpon->active_mode != AIROHA_XPON_MODE_XGPON ||
++	    READ_ONCE(xpon->onu_state) != AIROHA_XGPON_O5)
 +		return false;
 +
-+	xpon->stats.rx_mbi_overrun_recovery_count++;
-+	xpon->stats.rx_mbi_overrun_cooldown_active = true;
-+	xpon->stats.rx_mbi_overrun_cooldown_until =
-+		now + msecs_to_jiffies(AIROHA_XGPON_RX_MBI_OVERRUN_COOLDOWN_MS);
-+	dev_warn(
-+		xpon->dev,
-+		"sustained O5 RX MBI FIFO overrun storm (%u events over %u ms); resetting XG-PON MAC epoch (recovery %u)\n",
-+		xpon->stats.rx_mbi_overrun_window_events,
-+		jiffies_to_msecs(now - xpon->stats.rx_mbi_overrun_since),
-+		xpon->stats.rx_mbi_overrun_recovery_count);
-+	airoha_xpon_xgpon_restart_mac(xpon, "RX MBI FIFO overrun");
++	spin_lock_irqsave(&xpon->rx_mbi_lock, flags);
++	now = get_jiffies_64();
++	storm_until = xpon->rx_mbi_storm_until;
++	spin_unlock_irqrestore(&xpon->rx_mbi_lock, flags);
++	if (!storm_until || time_after64(now, storm_until) ||
++	    (xpon->rx_mbi_recover_after &&
++	     time_before64(now, xpon->rx_mbi_recover_after)))
++		return false;
 +
++	airoha_xpon_xgpon_restart_mac(xpon, "MBI RX overrun storm");
++	xpon->rx_mbi_recover_after = get_jiffies_64() +
++		msecs_to_jiffies(AIROHA_XPON_MBI_RECOVERY_COOLDOWN_MS);
++	xpon->stats.rx_mbi_recovery_count++;
 +	return true;
 +}
 +
- void airoha_xpon_xgpon_advance(struct airoha_xpon *xpon, u32 phy_events,
-                                unsigned long *delay)
+ static void airoha_xpon_xgpon_recover_no_sync(struct airoha_xpon *xpon,
+                                               unsigned long *delay)
  {
-@@ -787,5 +883,10 @@ void airoha_xpon_xgpon_advance(struct airoha_xpon *xpon, u32 phy_events,
- 		return;
- 	}
- 
-+	if (airoha_xpon_xgpon_check_rx_mbi_overrun_locked(xpon)) {
-+		*delay = msecs_to_jiffies(AIROHA_XPON_LINK_POLL_MS);
-+		return;
-+	}
-+
- 	airoha_xpon_xgpon_advance_xgtc(xpon, delay);
- }
+@@ -713,6 +781,8 @@ static void airoha_xpon_xgpon_advance_xgtc(struct airoha_xpon *xpon,
+ 				return;
+ 			}
+ 		}
++		if (airoha_xpon_xgpon_recover_mbi(xpon))
++			return;
+ 		ret = airoha_xpon_try_arm_upstream(xpon);
+ 		if (ret) {
+ 			xpon->last_start_error = ret;
