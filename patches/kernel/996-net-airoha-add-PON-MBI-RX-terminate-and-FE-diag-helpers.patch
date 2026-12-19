@@ -1,0 +1,163 @@
+From: PonWrt Builder <builder@local>
+Date: Fri, 18 Dec 2026 19:30:00 -0800
+Subject: [PATCH] net: airoha: add PON MBI RX terminate and FE diagnostic helpers
+
+Expose GDM2 MBI RX termination (REG_GDM_CHN_RLS bit 24 MBI_RX_TERMINATE
+with bit 27 MBI_RX_BUSY polling) and read-only GDM2_CHN_RLS /
+FE_INT_STATUS diagnostics for airoha-xpon's AN7581 XG-PON RX MBI
+overrun recovery.
+
+Matches the vendor fe_core mbi_hang_unlock_by_terminate() sequence while
+avoiding rtnl_lock or QDMA/NAPI teardown so airoha-xpon can invoke it
+inside a sub-millisecond MAC-only reset window under state_lock.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index e97aba5..b242078 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ #include <linux/airoha-eth.h>
++#include <linux/delay.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -4296,6 +4297,74 @@ int airoha_eth_pon_get_datapath_stats(
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_pon_get_datapath_stats);
+ 
++int airoha_eth_pon_mbi_rx_terminate(struct net_device *netdev)
++{
++	struct airoha_gdm_dev *dev;
++	struct airoha_eth *eth;
++	unsigned long flags;
++	int gdm, i, ret = 0;
++	u32 val;
++
++	if (!netdev || netdev->netdev_ops != &airoha_netdev_ops)
++		return -EINVAL;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return -EOPNOTSUPP;
++	eth = dev->eth;
++	if (!eth)
++		return -ENODEV;
++
++	gdm = dev->port ? dev->port->id : AIROHA_GDM2_IDX;
++
++	/*
++	 * Pulse GDM2_CHN_RLS MBI_RX_TERMINATE while polling MBI_RX_BUSY,
++	 * matching vendor fe_core mbi_hang_unlock_by_terminate() semantics
++	 * without touching QDMA/NAPI or acquiring rtnl_lock.
++	 */
++	spin_lock_irqsave(&eth->fe_lock, flags);
++	val = airoha_fe_rr(eth, REG_GDM_CHN_RLS(gdm));
++	airoha_fe_wr(eth, REG_GDM_CHN_RLS(gdm), val | MBI_RX_TERMINATE);
++	for (i = 0; i < 12; i++) {
++		udelay(1);
++		val = airoha_fe_rr(eth, REG_GDM_CHN_RLS(gdm));
++		if (!(val & MBI_RX_BUSY))
++			break;
++	}
++	if (val & MBI_RX_BUSY)
++		ret = -ETIMEDOUT;
++	airoha_fe_wr(eth, REG_GDM_CHN_RLS(gdm), val & ~MBI_RX_TERMINATE);
++	spin_unlock_irqrestore(&eth->fe_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_mbi_rx_terminate);
++
++int airoha_eth_pon_get_fe_diag(struct net_device *netdev, u32 *gdm2_chn_rls,
++			       u32 *fe_int_status)
++{
++	struct airoha_gdm_dev *dev;
++	struct airoha_eth *eth;
++	int gdm;
++
++	if (!netdev || netdev->netdev_ops != &airoha_netdev_ops)
++		return -EINVAL;
++	dev = netdev_priv(netdev);
++	if (!test_bit(AIROHA_DEV_F_PON, &dev->flags))
++		return -EOPNOTSUPP;
++	eth = dev->eth;
++	if (!eth)
++		return -ENODEV;
++
++	gdm = dev->port ? dev->port->id : AIROHA_GDM2_IDX;
++	if (gdm2_chn_rls)
++		*gdm2_chn_rls = airoha_fe_rr(eth, REG_GDM_CHN_RLS(gdm));
++	if (fe_int_status)
++		*fe_int_status = airoha_fe_rr(eth, REG_FE_INT_STATUS);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_pon_get_fe_diag);
++
+ int airoha_eth_pon_register_controller(
+ 	struct net_device *netdev, const struct airoha_pon_link_ops *ops,
+ 	void *priv)
+@@ -4768,6 +4837,7 @@ static int airoha_probe(struct platform_device *pdev)
+ 		return -EINVAL;
+ 
+ 	eth->dev = &pdev->dev;
++	spin_lock_init(&eth->fe_lock);
+ 
+ 	err = dma_set_mask_and_coherent(eth->dev, DMA_BIT_MASK(32));
+ 	if (err) {
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index fddbe36..4f25033 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -756,6 +756,8 @@ struct airoha_eth {
+ 
+ 	unsigned long state;
+ 	void __iomem *fe_regs;
++	/* protect concurrent FE RMW accesses such as GDM2_CHN_RLS */
++	spinlock_t fe_lock;
+ 
+ 	struct airoha_npu __rcu *npu;
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index f0915b8..8bc95a8 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -39,6 +39,12 @@
+ #define FE_RST_GDM3_MBI_ARB_MASK	BIT(2)
+ #define FE_RST_CORE_MASK		BIT(0)
+ 
++#define REG_FE_INT_STATUS		0x0008
++#define FE_INT_GDM2_RX_2_GEMPORT_ISSUE	BIT(23)
++#define FE_INT_GDM2_RX_FIFO_OVERFLOW	BIT(22)
++#define FE_INT_GDM2_RX_MBI_BY_AUTOAGING	BIT(21)
++#define FE_INT_GDM2_RX_MBI_BY_CSR	BIT(20)
++
+ #define REG_FE_FOE_TS			0x0010
+ 
+ #define REG_FE_WAN_PORT			0x0024
+@@ -167,7 +173,9 @@
+ #define LPBK_EN_MASK			BIT(0)
+ 
+ #define REG_GDM_CHN_RLS(_n)		(GDM_BASE(_n) + 0x20)
++#define MBI_RX_BUSY			BIT(27)
+ #define MBI_RX_AGE_SEL_MASK		GENMASK(26, 25)
++#define MBI_RX_TERMINATE		BIT(24)
+ #define MBI_TX_AGE_SEL_MASK		GENMASK(18, 17)
+ 
+ #define REG_GDM_TXCHN_EN(_n)		(GDM_BASE(_n) + 0x24)
+diff --git a/include/linux/airoha-eth.h b/include/linux/airoha-eth.h
+index 75ce6b5..9b43868 100644
+--- a/include/linux/airoha-eth.h
++++ b/include/linux/airoha-eth.h
+@@ -92,6 +92,9 @@ int airoha_eth_pon_configure_epon(struct net_device *netdev, u8 channel,
+ 				  bool valid);
+ int airoha_eth_pon_get_datapath_stats(
+ 	struct net_device *netdev, struct airoha_pon_datapath_stats *stats);
++int airoha_eth_pon_mbi_rx_terminate(struct net_device *netdev);
++int airoha_eth_pon_get_fe_diag(struct net_device *netdev, u32 *gdm2_chn_rls,
++			       u32 *fe_int_status);
+ /* Send control_netdev frames through the pon_netdev QDMA ring. */
+ int airoha_eth_pon_xmit_control(
+ 	struct net_device *pon_netdev, struct net_device *control_netdev,
