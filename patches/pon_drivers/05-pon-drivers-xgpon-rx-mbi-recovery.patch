@@ -29,10 +29,19 @@ Key details:
 
 ---
 diff --git a/airoha-xpon/src/airoha-xpon-diagnostics.c b/airoha-xpon/src/airoha-xpon-diagnostics.c
-index 6f99501..f80b744 100644
+index 6f99501..bfef798 100644
 --- a/airoha-xpon/src/airoha-xpon-diagnostics.c
 +++ b/airoha-xpon/src/airoha-xpon-diagnostics.c
-@@ -487,6 +487,43 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
+@@ -49,6 +49,8 @@ airoha_xgpon_onu_state_name(enum airoha_xgpon_onu_state state)
+ 		return "O4";
+ 	case AIROHA_XGPON_O5:
+ 		return "O5";
++	case AIROHA_XGPON_O6:
++		return "O6";
+ 	case AIROHA_XGPON_O7:
+ 		return "O7";
+ 	default:
+@@ -487,6 +489,43 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
  	/* Only the active MAC has a clock under the selected line mode. */
  	available = xpon->active_mode_valid && xpon->mac_initialized;
  	seq_printf(m, "available: %d\n", available);
@@ -76,7 +85,7 @@ index 6f99501..f80b744 100644
  	if (!available)
  		goto out;
  	epon = airoha_xpon_mode_is_epon(xpon->active_mode);
-@@ -499,13 +536,15 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
+@@ -499,13 +538,15 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
  		           "fifo_error: 0x%08x\n"
  		           "tx_error: 0x%08x\n"
  		           "rx_error: 0x%08x\n"
@@ -94,7 +103,7 @@ index 6f99501..f80b744 100644
  	}
  out:
  	mutex_unlock(&xpon->state_lock);
-@@ -687,6 +726,48 @@ static const struct file_operations pon_recover_tx_fops = {
+@@ -687,6 +728,48 @@ static const struct file_operations pon_recover_tx_fops = {
  	.llseek = noop_llseek,
  };
  
@@ -143,7 +152,7 @@ index 6f99501..f80b744 100644
  void airoha_xpon_debugfs_init(struct airoha_xpon *xpon)
  {
  	char name[64];
-@@ -710,6 +791,8 @@ void airoha_xpon_debugfs_init(struct airoha_xpon *xpon)
+@@ -710,6 +793,8 @@ void airoha_xpon_debugfs_init(struct airoha_xpon *xpon)
  	                    &pon_datapath_debug_fops);
  	debugfs_create_file("recover_tx", 0200, xpon->debug_dir, xpon,
  	                    &pon_recover_tx_fops);
@@ -262,7 +271,7 @@ index f42644d..61a56d7 100644
  	atomic_set(&xpon->epon.register_request_count, 0);
  	xpon->lifecycle = AIROHA_XPON_STOPPED;
 diff --git a/airoha-xpon/src/airoha-xpon-private.h b/airoha-xpon/src/airoha-xpon-private.h
-index d2bf22a..98b858e 100644
+index d2bf22a..aa817fa 100644
 --- a/airoha-xpon/src/airoha-xpon-private.h
 +++ b/airoha-xpon/src/airoha-xpon-private.h
 @@ -9,6 +9,7 @@
@@ -273,7 +282,15 @@ index d2bf22a..98b858e 100644
  #include <linux/types.h>
  #include <linux/workqueue.h>
  
-@@ -184,6 +185,17 @@ struct airoha_xpon_stats {
+@@ -132,6 +133,7 @@ enum airoha_xgpon_onu_state {
+ 	AIROHA_XGPON_O2_3 = 2,
+ 	AIROHA_XGPON_O4 = 4,
+ 	AIROHA_XGPON_O5 = 5,
++	AIROHA_XGPON_O6 = 6,
+ 	AIROHA_XGPON_O7 = 7,
+ };
+ 
+@@ -184,6 +186,17 @@ struct airoha_xpon_stats {
  	unsigned int mac_error_irq_count;
  	unsigned int rx_mbi_header_overrun_irq_count;
  	unsigned int rx_mbi_payload_overrun_irq_count;
@@ -291,7 +308,7 @@ index d2bf22a..98b858e 100644
  	unsigned int tx_late_error_count;
  	unsigned int tx_resync_count;
  	unsigned int tx_resync_failure_count;
-@@ -292,6 +304,18 @@ struct airoha_xpon {
+@@ -292,6 +305,18 @@ struct airoha_xpon {
  	atomic_t tx_resync_pending;
  	/* Assign_Alloc-ID queues deferred data paths for link_work. */
  	atomic_t data_path_retry_pending;
